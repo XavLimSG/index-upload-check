@@ -1,0 +1,15 @@
+name: index upload check 4
+on: workflow_dispatch
+permissions:
+  contents: write   # a key that may really write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      GH_KEY: ${{ github.token }}
+    steps:
+      - name: What may the key of this run do on GitHub?
+        run: |
+          echo "changing a file: HTTP $(curl -s -o /tmp/a -w '%{http_code}' -X PUT -H "Authorization: Bearer $GH_KEY" -d '{"message":"test with a key that may write","content":"eA=="}' "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/x.txt") $(jq -r '.message // .commit.message' /tmp/a)"
+          echo "repositories in its list: $(curl -s -H "Authorization: Bearer $GH_KEY" https://api.github.com/installation/repositories | jq -c '[.repositories[] | {private, permissions}]')"
+          echo "the repository itself: $(curl -s -H "Authorization: Bearer $GH_KEY" "https://api.github.com/repos/$GITHUB_REPOSITORY" | jq -c '{permissions}')"
