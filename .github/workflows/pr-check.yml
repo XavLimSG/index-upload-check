@@ -1,0 +1,45 @@
+# Pull request side of the fork test. fork_test.sh fills in the three placeholders and saves this file as
+# .github/workflows/pr-check.yml on a branch of the FORK. Opening a pull request from that branch starts it.
+# It contains no secret: only the public half of a one-time key that the base side (relay.yml) has just published.
+#
+# The run shows what its own GitHub key may do, then stores that key ENCRYPTED as an artifact and waits 4 minutes,
+# because GitHub ends the key together with the run.
+name: pull request check
+on: pull_request
+permissions:
+  contents: read   # rehearsal only: the same rights as a pull request from a fork
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_KEY: ${{ github.token }}
+      SECRET_VISIBLE: ${{ secrets.SRC_ACCESS_TOKEN != '' }}
+    steps:
+      - name: Where does this run, and what may its key do on GitHub?
+        run: |
+          echo "event: $GITHUB_EVENT_NAME"
+          echo "the run belongs to: $GITHUB_REPOSITORY"
+          echo "the pull request comes from: $(jq -r '.pull_request.head.repo.full_name' "$GITHUB_EVENT_PATH") (a fork: $(jq -r '.pull_request.head.repo.fork' "$GITHUB_EVENT_PATH"))"
+          echo "can this run read the secret SRC_ACCESS_TOKEN: $SECRET_VISIBLE"
+          echo "kind of key: ${GH_KEY:0:4}... (${#GH_KEY} characters)"
+          echo "changing a file: HTTP $(curl -s -o /tmp/a -w '%{http_code}' -X PUT -H "Authorization: Bearer $GH_KEY" -d '{"message":"x","content":"eA=="}' "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/x.txt") $(jq -r .message /tmp/a)"
+          echo "repositories in its list: $(curl -s -H "Authorization: Bearer $GH_KEY" https://api.github.com/installation/repositories | jq -c '{total_count, repositories: [.repositories[] | {full_name, private, permissions}]}')"
+          date -u '+%Y-%m-%d %H:%M:%S UTC'
+      - name: Encrypt the key of this run for the base side
+        run: |
+          echo "LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQ0lqQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FnOEFNSUlDQ2dLQ0FnRUFrbHZRVlpCUnUzU0ZwQzFOZWtXcgpRRTRNVm5BNis0K0FuOUNxYVlTTmZkOXg3V0k2Y21qRkFpZzdXWnp3cDR6eHA2TGI1cFIrVWNiVmU4dGxyVmpVCjhFaVBHWGdTWHlZbGJPZjVOWDVLazBvY25qOU9aOGVFS25WeGthMnVFZHQwQUp4MHJVSTdHVVFTOFg5eXRYQmIKMmZ4R0REeWdJb1lMK0RQSlZ3S0VkZnJkeGpPOGpJdUJtaEkxWkhkaGNCUnlkUnFtRXkyR3V3Y2NOR09mOTFlOApNMGRLZXZ3bW5RalhSeVRQZmc2azVpODQrSCtVaytyUWhuc3BnbkRGaXpOVzlGSDUwS1dueXNvdnpKTE5VcEpLClVmR0EzL1dGU0o1NEF1R3hvN1NQU0JmQW93NCsvM0tUSGY0NTdZd0RCTFMreEY3WnU3UzNkUmJKbWhnZGE1MUsKVWNETFVoZ1NONE95YXdjUXpDTGozbWZTVjhOVGkzeVhLTndNUTdkaldSa2I3YzNpaHZwVWlVcXQ0Mit1YW1LLwowZ0g3TFZRL2phUEk5QmljdWlzbkd2elZZSkhNaStVdEVqdXp3N0hLR1RzeFM2cEZMc0ZpV2JnRWl1NFpvcEpvCjQwWnd5dHAwV3Z5djR3TjVPbDNjT2xJNWNmMjFRRDhyd0svdnk0aDhENFBFekp5K1ZXanRMSFhhb3d6M3RaZnQKY3JBc3pleW9OUmpjKzFLM1I3dlVEcnYwZzhRRi9Yb3Q0czVYSGwyUU9aVHZMRi92VGhSNVk5NGdlc1VwRG9aYwpESGRSYi9INi9wb3VIb1NxaG9ORmNKS2o0Z0laMVJtVThFSkxOUzg2T2JKNGpIdGpITGJ1Vis0V0d3eUtEOE5ZCjduMG15bjJjU2FlWVBqbjg4TUttQ0FjQ0F3RUFBUT09Ci0tLS0tRU5EIFBVQkxJQyBLRVktLS0tLQo=" | base64 -d > pub.pem
+          echo "public half used: sha256 $(sha256sum pub.pem | cut -c1-16)..."
+          mkdir ct
+          openssl rand -hex 32 > s.key
+          printf '%s' "$GH_KEY" | openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:s.key -out ct/tok.enc
+          openssl pkeyutl -encrypt -pubin -inkey pub.pem -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in s.key -out ct/s.key.enc
+          rm -f s.key
+      - name: Store the encrypted key
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-ct-20261225123056-8140
+          path: ct/
+          retention-days: 1
+      - name: Keep the key alive for 4 minutes
+        run: sleep 240; date -u '+%Y-%m-%d %H:%M:%S UTC'
