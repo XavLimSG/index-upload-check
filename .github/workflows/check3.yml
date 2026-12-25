@@ -1,0 +1,24 @@
+name: index upload check 3
+on: workflow_dispatch
+permissions: {}   # no rights at all
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      SRC_ENDPOINT: https://sourcegraph.com
+      SRC_ACCESS_TOKEN: ${{ secrets.SRC_ACCESS_TOKEN }}
+      GH_KEY: ${{ github.token }}
+    steps:
+      - name: What may the key of this run do on GitHub?
+        run: |
+          echo "changing a file: HTTP $(curl -s -o /tmp/a -w '%{http_code}' -X PUT -H "Authorization: Bearer $GH_KEY" -d '{"message":"x","content":"eA=="}' "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/x.txt") $(jq -r .message /tmp/a)"
+          echo "repositories in its list: $(curl -s -H "Authorization: Bearer $GH_KEY" https://api.github.com/installation/repositories | jq -c '[.repositories[] | {private, permissions}]')"
+      - name: What does sourcegraph.com say?
+        run: |
+          RAW="$SRC_ACCESS_TOKEN"; TOKEN=$(printf '%s' "$RAW" | grep -oE 'sg[a-z]{1,3}_[A-Za-z0-9_]+' | head -1); echo "::add-mask::$TOKEN"; export SRC_ACCESS_TOKEN="$TOKEN"
+          echo "stored value: ${#RAW} characters in $(printf '%s' "$RAW" | wc -l) line breaks, token found: $([ -n "$TOKEN" ] && echo yes || echo no), ${#TOKEN} characters"
+          echo "Ch8SDQoIb3duLXRlc3QSATEaDGZpbGU6Ly8vd29yayABElkKCGhlbGxvLnRzEhAKAwAGCxIHbG9jYWwgMBgBGi8KB2xvY2FsIDAaJFRlc3QgZW50cnkgb2YgbXkgb3duIHRlc3QgcmVwb3NpdG9yeSIKdHlwZXNjcmlwdA==" | base64 -d > index.scip
+          curl -sL https://github.com/sourcegraph/src-cli/releases/latest/download/src_linux_amd64 -o /tmp/src && chmod +x /tmp/src && /tmp/src version | head -2
+          try() { echo "=== $1"; R="$2"; shift 2; /tmp/src code-intel upload -file=index.scip -repo="github.com/$R" -commit="$GITHUB_SHA" -root= -no-progress "$@" 2>&1 | head -12; date -u '+%H:%M:%S UTC'; }
+          try "key without any rights, its own repository" "$GITHUB_REPOSITORY" -github-token="$GH_KEY"
+          try "control: the same key, another repository of the same owner" "$GITHUB_REPOSITORY_OWNER/chia-blockchain" -github-token="$GH_KEY"
