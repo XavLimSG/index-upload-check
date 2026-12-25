@@ -1,0 +1,78 @@
+# Base side of the fork test. Save as .github/workflows/relay.yml in your own test repository (default branch).
+# It is started by hand, so it can read the repository secret SRC_ACCESS_TOKEN.
+#
+# What it does:
+#   1. creates a one-time key pair and publishes the PUBLIC half as an artifact
+#   2. waits until a pull request run (see pr-check.template.yml) has stored its own GitHub key, encrypted with that public half
+#   3. decrypts that key, hides it in the log, and asks sourcegraph.com with it
+# The private half never leaves this run. No Sourcegraph token is ever put into the pull request.
+name: fork test, base side
+on:
+  workflow_dispatch:
+    inputs:
+      nonce:
+        description: one-time name of this test
+        required: true
+permissions:
+  actions: read   # only to find and fetch the artifact of the pull request run
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SRC_ENDPOINT: https://sourcegraph.com
+      SRC_ACCESS_TOKEN: ${{ secrets.SRC_ACCESS_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+      NONCE: ${{ inputs.nonce }}
+      OTHER_REPO: XavLimSG/grt-head-ref-1783938084301
+    steps:
+      - name: Create a one-time key pair
+        run: |
+          case "$NONCE" in *[!A-Za-z0-9-]*|"") echo "bad nonce"; exit 1;; esac
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$RUNNER_TEMP/relay_key.pem" 2>/dev/null
+          openssl pkey -in "$RUNNER_TEMP/relay_key.pem" -pubout -out relay_pub.pem
+          echo "public half (sha256 $(sha256sum relay_pub.pem | cut -c1-16)...):"; cat relay_pub.pem
+      - name: Publish the public half
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-pub-${{ inputs.nonce }}
+          path: relay_pub.pem
+          retention-days: 1
+      - name: Wait for the encrypted key of the pull request run
+        run: |
+          ID=""
+          for i in $(seq 1 72); do
+            ID=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=relay-ct-$NONCE" --jq '.artifacts[0].id // empty' 2>/dev/null || true)
+            [ -n "$ID" ] && break
+            sleep 10
+          done
+          [ -n "$ID" ] || { echo "nothing arrived in 12 minutes"; exit 1; }
+          RUN=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ID" --jq '.workflow_run.id')
+          echo "artifact $ID arrived at $(date -u '+%Y-%m-%d %H:%M:%S UTC'). It was stored by this run:"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" --jq '{run: .id, event, status, started: .run_started_at, runs_in: .repository.full_name, code_comes_from: .head_repository.full_name, head_is_a_fork: .head_repository.fork, branch: .head_branch, started_by: .triggering_actor.login}'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ID/zip" > "$RUNNER_TEMP/ct.zip"
+          mkdir -p "$RUNNER_TEMP/ct" && unzip -o -q "$RUNNER_TEMP/ct.zip" -d "$RUNNER_TEMP/ct"
+          echo "RUN=$RUN" >> "$GITHUB_ENV"
+      - name: Decrypt the key of the pull request run and use it
+        run: |
+          openssl pkeyutl -decrypt -inkey "$RUNNER_TEMP/relay_key.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$RUNNER_TEMP/ct/s.key.enc" -out "$RUNNER_TEMP/s.key"
+          FT=$(openssl enc -d -aes-256-cbc -pbkdf2 -pass "file:$RUNNER_TEMP/s.key" -in "$RUNNER_TEMP/ct/tok.enc")
+          echo "::add-mask::$FT"
+          rm -f "$RUNNER_TEMP/s.key" "$RUNNER_TEMP/relay_key.pem"
+          [ -n "$FT" ] || { echo "decryption failed"; exit 1; }
+          echo "kind of key: ${FT:0:4}... (${#FT} characters)"
+          echo "=== GitHub, asked with the key of the pull request run"
+          echo "repositories in its list: $(curl -s -H "Authorization: Bearer $FT" https://api.github.com/installation/repositories | jq -c '{total_count, repositories: [.repositories[] | {full_name, private, permissions}]}')"
+          echo "changing a file: HTTP $(curl -s -o /tmp/a -w '%{http_code}' -X PUT -H "Authorization: Bearer $FT" -d '{"message":"x","content":"eA=="}' "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/x.txt") $(jq -r .message /tmp/a)"
+          echo "the pull request run is still: $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" --jq .status)"
+
+          # takes only the token, in case the secret was pasted with line breaks
+          RAW="$SRC_ACCESS_TOKEN"; TOKEN=$(printf '%s' "$RAW" | grep -oE 'sg[a-z]{1,3}_[A-Za-z0-9_]+' | head -1); echo "::add-mask::$TOKEN"; export SRC_ACCESS_TOKEN="$TOKEN"
+          echo "Sourcegraph token found: $([ -n "$TOKEN" ] && echo yes || echo no)"
+          echo "Ch8SDQoIb3duLXRlc3QSATEaDGZpbGU6Ly8vd29yayABElkKCGhlbGxvLnRzEhAKAwAGCxIHbG9jYWwgMBgBGi8KB2xvY2FsIDAaJFRlc3QgZW50cnkgb2YgbXkgb3duIHRlc3QgcmVwb3NpdG9yeSIKdHlwZXNjcmlwdA==" | base64 -d > index.scip
+          curl -sL https://github.com/sourcegraph/src-cli/releases/latest/download/src_linux_amd64 -o /tmp/src && chmod +x /tmp/src && /tmp/src version | head -2
+          date -u '+%Y-%m-%d %H:%M:%S UTC'
+          try() { echo "=== $1"; R="$2"; shift 2; /tmp/src code-intel upload -file=index.scip -repo="github.com/$R" -commit="$GITHUB_SHA" -root= -no-progress "$@" 2>&1 | head -12; date -u '+%H:%M:%S UTC'; sleep 2; }
+          try "control: no GitHub key" "$GITHUB_REPOSITORY"
+          try "key of the pull request run, for the repository that received the pull request" "$GITHUB_REPOSITORY" -github-token="$FT"
+          try "control: the same key, another repository of the same owner (github.com/$OTHER_REPO)" "$OTHER_REPO" -github-token="$FT"
